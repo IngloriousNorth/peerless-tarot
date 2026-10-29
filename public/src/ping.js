@@ -52,7 +52,7 @@ function threeThreeThreeSpread(cb){
 }
 
 function getData(arrDigits, cb) {
-  const proxyUrl = "https://Selapian--84abfed87a0d11f194f71607ee4eb77e.web.val.run";
+  const proxyUrl = "https://selapian--2f58e6388fb311f1b0781607ee4eb77e.web.val.run/";
 
   $.get(proxyUrl)
     .done(function(data) {
