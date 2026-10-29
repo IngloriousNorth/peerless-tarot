@@ -1,135 +1,173 @@
 const express = require('express');
-const http = require('http');
-const { WebSocketServer } = require('ws');
 const path = require('path');
+const bodyParser = require('body-parser');
 const tripcode = require('tripcode');
+const { check, validationResult } = require('express-validator');
 const he = require('he');
 
 const app = express();
-const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// --- IN-MEMORY STORAGE (No Redis, No Database!) ---
-// Maps tripcode strings directly to active room objects stored in server RAM
+// --- IN-MEMORY STORAGE (No Redis, No WebSockets!) ---
+// Stores active rooms mapped directly in server RAM
 const activeRooms = new Map();
 
-// Helper function to broadcast the current list of active oracle readers to all connected browser clients
-function broadcastReadersList() {
-  const tripcodes = [], wallet_addresses = [], sums = [], trading = [];
-  
-  for (const [tc, data] of activeRooms.entries()) {
-    if (data.oracleWs) { // Only list rooms that have an active connected Oracle
-      tripcodes.push(data.tripcode);
-      wallet_addresses.push(data.wallet_address || "");
-      sums.push(data.sum || 0);
-      trading.push(data.trading || false);
-    }
-  }
-
-  const payload = JSON.stringify({ type: 'READERS_UPDATE', tripcodes, trading, sums, wallet_addresses });
-  wss.clients.forEach(client => {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
-    }
-  });
+// Helper to set or update a room in memory
+function setReader(trips, data) {
+  activeRooms.set(trips, data);
 }
 
-// --- WEBSOCKET REAL-TIME SIGNALING & STATE HANDLER ---
-wss.on('connection', (ws) => {
-  let currentTripcode = null;
-  let clientRole = null; // 'oracle' or 'querent'
+function getReader(trips) {
+  return activeRooms.get(trips) || null;
+}
 
-  ws.on('message', (message) => {
-    let data;
-    try {
-      data = JSON.parse(message);
-    } catch (e) {
-      return; // Ignore malformed JSON
-    }
+app.post("/pong", (req, res) => {
+  const { trips } = req.body;
+  if (trips) {
+    const reader = getReader(trips);
+    if (reader) setReader(trips, reader); 
+  }
+  res.end();
+});
 
-    // 1. Oracle initiates/creates a room
-    if (data.type === 'INITIATE') {
-      const decodedTrip = tripcode(he.decode(data.trips));
-      currentTripcode = decodedTrip;
-      clientRole = 'oracle';
+app.post("/initiate", [
+  check("trips").not().isEmpty().trim().escape(),
+  check("sequence").not().isEmpty().custom(value => {
+    try { JSON.parse(value); } catch (e) { return false; }
+    return true;
+  }).trim().escape()
+], (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
-      const roomData = activeRooms.get(decodedTrip) || {
-        sequence: null,
-        tripcode: decodedTrip,
-        hail: null,
-        wallet_address: data.wallet_address || "",
-        sum: data.sum || 0,
-        trading: data.trading || false
-      };
+  const trips = tripcode(he.decode(req.body.trips));
 
-      roomData.sequence = JSON.parse(he.decode(data.sequence));
-      roomData.oracleWs = ws;
-      activeRooms.set(decodedTrip, roomData);
+  const readerData = {
+    sequence: JSON.parse(he.decode(req.body.sequence)),
+    tripcode: trips,
+    hail: null,
+    wallet_address: req.body.wallet_address || "",
+    sum: req.body.sum || 0,
+    trading: req.body.trading || false
+  };
 
-      ws.send(JSON.stringify({ type: 'INITIATED', tripcode: decodedTrip }));
-      broadcastReadersList();
-    }
+  setReader(trips, readerData);
+  res.json({ tripcode: trips });
+});
 
-    // 2. Querent requests sequence data for a tripcode
-    if (data.type === 'GET_SEQUENCE') {
-      const tc = he.decode(data.tripcode);
-      const room = activeRooms.get(tc);
-      if (room) {
-        ws.send(JSON.stringify({ type: 'SEQUENCE_DATA', sequence: JSON.stringify(room.sequence) }));
-      } else {
-        ws.send(JSON.stringify({ type: 'ERROR', message: "Session expired or not found" }));
-      }
-    }
+app.get("/sequence/:tripcode", [check("tripcode").not().isEmpty().trim().escape()], (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
-    // 3. Querent sends Magick / Query
-    if (data.type === 'MAGICK') {
-      const tc = he.decode(data.tripcode);
-      currentTripcode = tc;
-      clientRole = 'querent';
+  const tc = he.decode(req.params.tripcode);
+  const reader = getReader(tc);
 
-      const room = activeRooms.get(tc);
-      if (room) {
-        room.hail = JSON.parse(he.decode(data.sequence));
-        room.querentWs = ws;
+  if (!reader) return res.status(404).json({ error: "Session expired or not found" });
 
-        // Instantly push the query to the Oracle via WebSocket (No HTTP polling needed!)
-        if (room.oracleWs && room.oracleWs.readyState === WebSocket.OPEN) {
-          room.oracleWs.send(JSON.stringify({ type: 'HAIL_RECEIVED', sequence: JSON.stringify(room.hail) }));
-        }
-      }
-    }
-
-    // 4. Cleanup when session is established or deleted
-    if (data.type === 'DELETE_ORACLE' || data.type === 'ESTABLISHED') {
-      if (currentTripcode) {
-        activeRooms.delete(currentTripcode);
-        broadcastReadersList();
-      }
-    }
-  });
-
-  // Automatically clean up memory when an Oracle or Querent closes their browser window/tab
-  ws.on('close', () => {
-    if (currentTripcode && clientRole === 'oracle') {
-      activeRooms.delete(currentTripcode);
-      broadcastReadersList();
-    }
+  res.json({
+    sequence: JSON.stringify(reader.sequence)
   });
 });
 
-// Fallback frontend handler
+app.post("/magick", [
+  check("tripcode").not().isEmpty().trim().escape(),
+  check("sequence").not().isEmpty().custom(value => {
+    try { JSON.parse(value); } catch (e) { return false; }
+    return true;
+  }).trim().escape()
+], (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  const tc = decodeURIComponent(decodeURIComponent(req.body.tripcode));
+  const reader = getReader(tc) || {};
+
+  reader.tripcode = tc;
+  reader.hail = JSON.parse(he.decode(req.body.sequence));
+
+  setReader(tc, reader);
+  res.end();
+});
+
+app.get("/hail/:tripcode", [
+  check("tripcode").not().isEmpty().trim().escape()
+], (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  const trips = tripcode(he.decode(req.params.tripcode));
+  const reader = getReader(trips);
+
+  if (reader && reader.hail) {
+    res.json({
+      sequence: JSON.stringify(reader.hail)
+    });
+  } else {
+    res.end();
+  }
+});
+
+app.post("/established/:tripcode", [check("tripcode").not().isEmpty().trim().escape()], (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  const trips = tripcode(he.decode(req.params.tripcode));
+  const reader = getReader(trips);
+
+  if (reader) {
+    activeRooms.delete(trips);
+  }
+
+  res.json({
+    sum: reader ? reader.sum : 0,
+    wallet_address: reader ? reader.wallet_address : ""
+  });
+});
+
+app.post("/delete_oracle/:tripcode", [check("tripcode").not().isEmpty().trim().escape()], (req, res) => {
+  const trips = tripcode(he.decode(req.params.tripcode));
+  activeRooms.delete(trips);
+  res.end();
+});
+
+app.get("/readers", (req, res) => {
+  const tripcodes = [], wallet_addresses = [], sums = [], trading = [];
+
+  for (const [tc, reader] of activeRooms.entries()) {
+    if (reader) {
+      wallet_addresses.push(reader.wallet_address || "");
+      sums.push(reader.sum || 0);
+      tripcodes.push(reader.tripcode);
+      trading.push(reader.trading || false);
+    }
+  }
+
+  res.json({ tripcodes, trading, sums, wallet_addresses });
+});
+
+app.get("/web3/:tripcode", check("tripcode").not().isEmpty().trim().escape(), (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  const tc = he.decode(req.params.tripcode);
+  const reader = getReader(tc);
+
+  if (!reader) return res.status(404).json({ error: "Not found" });
+
+  return res.json({ sum: reader.sum, wallet_address: reader.wallet_address });
+});
+
 app.all('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'thought.html'));
 });
 
-// Bind to the port provided by the host (or default to 3000 locally)
+// Start standard Express server
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-  console.log(`P2P Tarot Server running smoothly on port ${PORT}`);
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
 });
 
-module.exports = server;
+module.exports = app;
