@@ -1,94 +1,86 @@
-function threeThreeThreeSpread(cb){
+function threeThreeThreeSpread(cb) {
+  var arrDigits = [];
 
-	var arrDigits = [];
-	//some quirk with quantum / tarot combination? 
-	getData(arrDigits, function(err, data){
+  // Helper to check if a card (ignoring sign) is already in arrDigits
+  function isAlreadyDrawn(cardIndex) {
+    return arrDigits.some(function(val) {
+      return Math.abs(val) === cardIndex;
+    });
+  }
 
-			//nonquantum upsidedown technically reverses structure of quantum computing
+  // Helper to apply optional upside-down (negative) reversal
+  function applyOrientation(cardIndex, allowReverse) {
+    if (!allowReverse) return cardIndex;
+    var upsidedown = Math.floor(Math.random() * 2);
+    return upsidedown === 1 ? cardIndex * -1 : cardIndex;
+  }
 
-			var upsidedown = Math.floor(Math.random() * 2);
-			
-			if(upsidedown === 1){
-				upsidedown = -1
-			}
-		
-			if(upsidedown === -1){
-				arrDigits.push(data * -1);
-			}
-			else{
-				arrDigits.push(data);
-			}
-			getData(arrDigits, function(err, data){				
-					var upsidedown = Math.floor(Math.random() * 2);
-				
-					if(upsidedown === 1){
-						upsidedown = -1
-					}
+  getData(arrDigits, isAlreadyDrawn, function(err, data) {
+    if (err) return cb(err);
+    arrDigits.push(applyOrientation(data, true));
 
-					/*if(upsidedown === -1){
-						arrDigits.push(data * -1);
-					}
-					else{*/
-						arrDigits.push(data);
-					//}
-	
-					getData(arrDigits, function(err, data){						
-							var upsidedown = Math.floor(Math.random() * 2);
-					
-							if(upsidedown === 1){
-								upsidedown = -1
-							}
-							/*if(upsidedown === -1){
-								arrDigits.push(data * -1);
-							}
-							else{*/
-							arrDigits.push(data);
-							//}
-							cb(null, arrDigits);							
-					});	
-			});
-		
-	});
+    getData(arrDigits, isAlreadyDrawn, function(err, data) {
+      if (err) return cb(err);
+      // Reversal block left commented out to match your original logic
+      /* arrDigits.push(applyOrientation(data, true)); */
+      arrDigits.push(data);
+
+      getData(arrDigits, isAlreadyDrawn, function(err, data) {
+        if (err) return cb(err);
+        // Reversal block left commented out to match your original logic
+        /* arrDigits.push(applyOrientation(data, true)); */
+        arrDigits.push(data);
+
+        cb(null, arrDigits);
+      });
+    });
+  });
 }
 
-function getData(arrDigits, cb) {
-  const proxyUrl = "https://selapian--2f58e6388fb311f1b0781607ee4eb77e.web.val.run/";
+function getData(arrDigits, isAlreadyDrawn, cb) {
+  const proxyUrl = "https://qrngproxy.vercel.app/api/proxy?length=1";
 
   $.get(proxyUrl)
-    .done(function(data) {
-      if (data && typeof data.number === "number") {
-        // Map 0-255 down to 0-76 (77 cards total)
-        var cardIndex = data.number % 77;
+    .done(function(response) {
+      // Support both direct object and JSON string responses
+      var payload = typeof response === "string" ? JSON.parse(response) : response;
 
-        // Check if card has already been drawn
-        if (arrDigits.indexOf(cardIndex) === -1) {
-          console.log("Card " + cardIndex + " QRNG Success!")
-          cb(null, cardIndex);
-        } else {
-          // Card already drawn; retry
-          getData(arrDigits, cb);
+      if (payload && typeof payload.qrn === "string") {
+        var parsedValue = parseInt(payload.qrn, 16);
+
+        if (!isNaN(parsedValue)) {
+          // Map parsed hex value down to 0-76 (77 cards total)
+          var cardIndex = Math.abs(parsedValue) % 77;
+
+          if (!isAlreadyDrawn(cardIndex)) {
+            console.log("Card " + cardIndex + " QRNG Success!");
+            cb(null, cardIndex);
+          } else {
+            // Card already drawn; retry
+            getData(arrDigits, isAlreadyDrawn, cb);
+          }
+          return;
         }
-      } else {
-      	console.log("Pseudo-random fallback");
-        fallbackRandom(arrDigits, cb);
       }
+
+      console.log("Pseudo-random fallback");
+      fallbackRandom(arrDigits, isAlreadyDrawn, cb);
     })
     .fail(function() {
-      console.warn("Val.town proxy unreachable; falling back to local math random.");
-      fallbackRandom(arrDigits, cb);
+      console.warn("QRNG proxy unreachable; falling back to local math random.");
+      fallbackRandom(arrDigits, isAlreadyDrawn, cb);
     });
 }
 
-function fallbackRandom(arrDigits, cb) {
+function fallbackRandom(arrDigits, isAlreadyDrawn, cb) {
   function randomIntFromInterval(min, max) {
     return Math.floor(Math.random() * (max - min + 1) + min);
   }
 
   const rndInt = randomIntFromInterval(0, 76);
-  if (arrDigits.indexOf(rndInt) === -1) {
+  if (!isAlreadyDrawn(rndInt)) {
     cb(null, rndInt);
   } else {
-    getData(arrDigits, cb);
+    fallbackRandom(arrDigits, isAlreadyDrawn, cb);
   }
-
 }
