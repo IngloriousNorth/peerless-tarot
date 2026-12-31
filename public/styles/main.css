@@ -223,7 +223,7 @@ h1 a, h1 a:visited{
     padding-right: 5px;
     overflow-y: auto;
     overflow-x: hidden; /* Prevent horizontal scrollbars */
-    background-color: black;
+    background-color: white;
     position: fixed;
     top: 100px;
     left: 0;
